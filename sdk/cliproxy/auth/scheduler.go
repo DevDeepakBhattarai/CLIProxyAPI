@@ -22,6 +22,7 @@ const (
 	schedulerStrategyRoundRobin         schedulerStrategy = 1
 	schedulerStrategyFillFirst          schedulerStrategy = 2
 	schedulerStrategyWeightedRoundRobin schedulerStrategy = 3
+	schedulerStrategySoonestResetFirst  schedulerStrategy = 4
 )
 
 // scheduledState describes how an auth currently participates in a model shard.
@@ -175,6 +176,8 @@ func selectorStrategy(selector Selector) schedulerStrategy {
 		return schedulerStrategyFillFirst
 	case *WeightedRoundRobinSelector:
 		return schedulerStrategyWeightedRoundRobin
+	case *SoonestResetFirstSelector:
+		return schedulerStrategySoonestResetFirst
 	case nil, *RoundRobinSelector:
 		return schedulerStrategyRoundRobin
 	default:
@@ -523,6 +526,26 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
 		route := namespace + ":" + canonicalModelLookupKey(weightedSelectorStateModel(ctx, model))
 		return s.pickWeightedPoolLocked(route, priority, transportClass, entries, accountingPredicate, pinnedAuthID, nonWebsocketOnly)
 	}
+	if strategy == schedulerStrategySoonestResetFirst {
+		now := time.Now()
+		shard.promoteExpiredLocked(now)
+		priority, ready := shard.highestReadyPriorityLocked(preferWebsocket, predicate)
+		if !ready {
+			return nil, shard.unavailableErrorLocked(provider, model, predicate)
+		}
+		bucket := shard.readyByPriority[priority]
+		if bucket == nil {
+			return nil, shard.unavailableErrorLocked(provider, model, predicate)
+		}
+		view := &bucket.all
+		if preferWebsocket && bucket.ws.pickFirst(predicate) != nil {
+			view = &bucket.ws
+		}
+		if picked := pickSoonestResetFromProviderEntriesLocked(providerState, view.flat, providerKey, model, now, predicate); picked != nil {
+			return picked, nil
+		}
+		return nil, shard.unavailableErrorLocked(provider, model, predicate)
+	}
 	if picked := shard.pickReadyLocked(preferWebsocket, strategy, predicate); picked != nil {
 		return picked, nil
 	}
@@ -644,6 +667,39 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
 			if picked != nil {
 				return picked, providerKey, nil
 			}
+		}
+		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
+	}
+
+	if strategy == schedulerStrategySoonestResetFirst {
+		var best *Auth
+		var bestProvider string
+		var bestRank soonestResetRank
+		for providerIndex, providerKey := range normalized {
+			shard := candidateShards[providerIndex]
+			if shard == nil {
+				continue
+			}
+			bucket := shard.readyByPriority[bestPriority]
+			if bucket == nil {
+				continue
+			}
+			providerState := s.providers[providerKey]
+			for _, entry := range bucket.all.flat {
+				if entry == nil || entry.auth == nil || (predicate != nil && !predicate(entry)) {
+					continue
+				}
+				candidate := latestProviderScheduledAuthLocked(providerState, entry)
+				rank := authSoonestResetRank(candidate, providerKey, model, now)
+				if best == nil || rank.less(bestRank) {
+					best = candidate
+					bestProvider = providerKey
+					bestRank = rank
+				}
+			}
+		}
+		if best != nil {
+			return best, bestProvider, nil
 		}
 		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
 	}
@@ -1524,6 +1580,8 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
 		picked = view.pickFirst(predicate)
 	case schedulerStrategyWeightedRoundRobin:
 		picked = view.pickWeighted(predicate)
+	case schedulerStrategySoonestResetFirst:
+		picked = view.pickSoonestReset(m.modelKey, time.Now(), predicate)
 	default:
 		picked = view.pickRoundRobin(predicate)
 	}
@@ -1830,6 +1888,51 @@ func (v *readyView) pickFirst(predicate func(*scheduledAuth) bool) *scheduledAut
 		}
 	}
 	return nil
+}
+
+func (v *readyView) pickSoonestReset(model string, now time.Time, predicate func(*scheduledAuth) bool) *scheduledAuth {
+	var best *scheduledAuth
+	var bestRank soonestResetRank
+	for _, entry := range v.flat {
+		if entry == nil || entry.auth == nil || (predicate != nil && !predicate(entry)) {
+			continue
+		}
+		rank := authSoonestResetRank(entry.auth, "", model, now)
+		if best == nil || rank.less(bestRank) {
+			best = entry
+			bestRank = rank
+		}
+	}
+	return best
+}
+
+func latestProviderScheduledAuthLocked(providerState *providerScheduler, entry *scheduledAuth) *Auth {
+	if entry == nil {
+		return nil
+	}
+	if providerState != nil && entry.auth != nil {
+		if latest := providerState.auths[entry.auth.ID]; latest != nil && latest.auth != nil {
+			return latest.auth
+		}
+	}
+	return entry.auth
+}
+
+func pickSoonestResetFromProviderEntriesLocked(providerState *providerScheduler, entries []*scheduledAuth, provider, model string, now time.Time, predicate func(*scheduledAuth) bool) *Auth {
+	var best *Auth
+	var bestRank soonestResetRank
+	for _, entry := range entries {
+		if entry == nil || entry.auth == nil || (predicate != nil && !predicate(entry)) {
+			continue
+		}
+		candidate := latestProviderScheduledAuthLocked(providerState, entry)
+		rank := authSoonestResetRank(candidate, provider, model, now)
+		if best == nil || rank.less(bestRank) {
+			best = candidate
+			bestRank = rank
+		}
+	}
+	return best
 }
 
 // pickRoundRobin returns the next ready entry using flat round-robin traversal.
