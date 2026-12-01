@@ -10,18 +10,22 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
+const codexShortWindowMaxMinutes = 1440
+
 // SoonestResetFirstSelector selects the available credential whose active quota window
-// resets soonest, maximizing utilization of expiring rolling subscription quotas before
-// they reset.
+// resets soonest, prioritizing short-horizon (e.g. 5-hour) rolling windows ahead of
+// longer-horizon (e.g. weekly/monthly) windows.
 //
-// Within the highest available priority tier, candidates are ordered into three buckets:
+// Within the highest available priority tier, candidates are ordered into four buckets:
 //  1. Unprobed quota-observable subscription credentials that have never been observed
 //     or completed inference in this process, so a newly started proxy discovers every
 //     account's real reset window before locking onto one credential.
-//  2. Credentials with an active future quota reset timestamp, ordered by earliest
-//     long-horizon reset (e.g. 7-day / 30-day window), then earliest short-horizon reset
-//     (e.g. 5-hour window), then deterministic credential ID.
-//  3. Remaining credentials (previously observed accounts whose window already reset and
+//  2. Credentials with an active future short-horizon reset window (e.g. Claude 5-hour,
+//     Codex <= 24h such as 5-hour 300m, Devin daily), ordered by earliest short-window
+//     reset, then earliest long-window reset, then deterministic credential ID.
+//  3. Credentials with only an active future long-horizon reset window (e.g. weekly 7-day
+//     or 30-day), ordered by earliest long-window reset, then deterministic credential ID.
+//  4. Remaining credentials (previously observed accounts whose window already reset and
 //     has not yet started ticking, API keys without rolling quota windows, or providers
 //     without quota reset headers), ordered deterministically by ID (fill-first).
 type SoonestResetFirstSelector struct {
@@ -88,33 +92,39 @@ func (s *SoonestResetFirstSelector) Pick(ctx context.Context, provider, model st
 type soonestResetBucket int
 
 const (
-	soonestResetBucketNeedsProbe   soonestResetBucket = 0
-	soonestResetBucketActiveWindow soonestResetBucket = 1
-	soonestResetBucketFallback     soonestResetBucket = 2
+	soonestResetBucketNeedsProbe  soonestResetBucket = 0
+	soonestResetBucketShortWindow soonestResetBucket = 1
+	soonestResetBucketLongWindow  soonestResetBucket = 2
+	soonestResetBucketFallback    soonestResetBucket = 3
 )
 
 type soonestResetRank struct {
-	bucket           soonestResetBucket
-	primaryResetAt   time.Time
-	secondaryResetAt time.Time
-	authID           string
+	bucket       soonestResetBucket
+	shortResetAt time.Time
+	longResetAt  time.Time
+	authID       string
 }
 
 func (a soonestResetRank) less(b soonestResetRank) bool {
 	if a.bucket != b.bucket {
 		return a.bucket < b.bucket
 	}
-	if a.bucket == soonestResetBucketActiveWindow {
-		if !a.primaryResetAt.Equal(b.primaryResetAt) {
-			return a.primaryResetAt.Before(b.primaryResetAt)
+	switch a.bucket {
+	case soonestResetBucketShortWindow:
+		if !a.shortResetAt.Equal(b.shortResetAt) {
+			return a.shortResetAt.Before(b.shortResetAt)
 		}
-		aHasSecondary := !a.secondaryResetAt.IsZero()
-		bHasSecondary := !b.secondaryResetAt.IsZero()
-		if aHasSecondary != bHasSecondary {
-			return aHasSecondary
+		aHasLong := !a.longResetAt.IsZero()
+		bHasLong := !b.longResetAt.IsZero()
+		if aHasLong != bHasLong {
+			return aHasLong
 		}
-		if aHasSecondary && !a.secondaryResetAt.Equal(b.secondaryResetAt) {
-			return a.secondaryResetAt.Before(b.secondaryResetAt)
+		if aHasLong && !a.longResetAt.Equal(b.longResetAt) {
+			return a.longResetAt.Before(b.longResetAt)
+		}
+	case soonestResetBucketLongWindow:
+		if !a.longResetAt.Equal(b.longResetAt) {
+			return a.longResetAt.Before(b.longResetAt)
 		}
 	}
 	return a.authID < b.authID
@@ -147,22 +157,30 @@ func authSoonestResetRank(auth *Auth, provider, model string, now time.Time) soo
 	}
 
 	primaryQuota, secondaryQuota, hasObservation := freshestQuotaStatesForAuth(auth, model)
-	primaryReset, secondaryReset := extractQuotaResetTimes(effectiveProvider, model, primaryQuota, now)
-	if primaryReset.IsZero() && secondaryQuota != nil {
-		primaryReset, secondaryReset = extractQuotaResetTimes(effectiveProvider, model, *secondaryQuota, now)
-	} else if secondaryReset.IsZero() && secondaryQuota != nil {
-		_, fallbackSecondary := extractQuotaResetTimes(effectiveProvider, model, *secondaryQuota, now)
-		if !fallbackSecondary.IsZero() {
-			secondaryReset = fallbackSecondary
+	shortReset, longReset := extractQuotaResetTimes(effectiveProvider, model, primaryQuota, now)
+	if secondaryQuota != nil && (shortReset.IsZero() || longReset.IsZero()) {
+		fallbackShort, fallbackLong := extractQuotaResetTimes(effectiveProvider, model, *secondaryQuota, now)
+		if shortReset.IsZero() && fallbackShort.After(now) {
+			shortReset = fallbackShort
+		}
+		if longReset.IsZero() && fallbackLong.After(now) {
+			longReset = fallbackLong
 		}
 	}
 
-	if primaryReset.After(now) {
+	if shortReset.After(now) {
 		return soonestResetRank{
-			bucket:           soonestResetBucketActiveWindow,
-			primaryResetAt:   primaryReset,
-			secondaryResetAt: secondaryReset,
-			authID:           auth.ID,
+			bucket:       soonestResetBucketShortWindow,
+			shortResetAt: shortReset,
+			longResetAt:  longReset,
+			authID:       auth.ID,
+		}
+	}
+	if longReset.After(now) {
+		return soonestResetRank{
+			bucket:      soonestResetBucketLongWindow,
+			longResetAt: longReset,
+			authID:      auth.ID,
 		}
 	}
 
@@ -231,7 +249,7 @@ func lookupModelStateForQuota(auth *Auth, model string) *ModelState {
 	return nil
 }
 
-func extractQuotaResetTimes(provider, model string, quota QuotaState, now time.Time) (primaryReset, secondaryReset time.Time) {
+func extractQuotaResetTimes(provider, model string, quota QuotaState, now time.Time) (shortReset, longReset time.Time) {
 	if len(quota.Signals) == 0 {
 		return time.Time{}, time.Time{}
 	}
@@ -260,26 +278,27 @@ func extractQuotaResetTimes(provider, model string, quota QuotaState, now time.T
 	}
 
 	if hasClaude {
-		if p, s := extractClaudeQuotaResets(lowerSignals, model, now); !p.IsZero() {
-			return p, s
+		if s, l := extractClaudeQuotaResets(lowerSignals, model, now); !s.IsZero() || !l.IsZero() {
+			return s, l
 		}
 	}
 	if hasCodex {
-		if p, s := extractCodexQuotaResets(lowerSignals, quota.ObservedAt, now); !p.IsZero() {
-			return p, s
+		if s, l := extractCodexQuotaResets(lowerSignals, quota.ObservedAt, now); !s.IsZero() || !l.IsZero() {
+			return s, l
 		}
 	}
 	if hasDevin {
-		if p, s := extractDevinQuotaResets(lowerSignals, now); !p.IsZero() {
-			return p, s
+		if s, l := extractDevinQuotaResets(lowerSignals, now); !s.IsZero() || !l.IsZero() {
+			return s, l
 		}
 	}
 	return extractGenericQuotaResets(lowerSignals, now)
 }
 
-func extractClaudeQuotaResets(signals map[string]string, model string, now time.Time) (primaryReset, secondaryReset time.Time) {
-	var longReset time.Time
-	var shortReset time.Time
+func extractClaudeQuotaResets(signals map[string]string, model string, now time.Time) (shortReset, longReset time.Time) {
+	if t, ok := parseQuotaResetTimestamp(signals["anthropic-ratelimit-unified-5h-reset"]); ok && t.After(now) {
+		shortReset = t
+	}
 
 	if t, ok := parseQuotaResetTimestamp(signals["anthropic-ratelimit-unified-7d-reset"]); ok && t.After(now) {
 		longReset = t
@@ -318,11 +337,7 @@ func extractClaudeQuotaResets(signals map[string]string, model string, now time.
 		longReset = fallbackScoped7d
 	}
 
-	if t, ok := parseQuotaResetTimestamp(signals["anthropic-ratelimit-unified-5h-reset"]); ok && t.After(now) {
-		shortReset = t
-	}
-
-	if longReset.IsZero() && shortReset.IsZero() {
+	if shortReset.IsZero() && longReset.IsZero() {
 		if t, ok := parseQuotaResetTimestamp(signals["anthropic-ratelimit-unified-reset"]); ok && t.After(now) {
 			claim := strings.ToLower(strings.TrimSpace(signals["anthropic-ratelimit-unified-representative-claim"]))
 			if strings.HasPrefix(claim, "five_hour") || strings.HasPrefix(claim, "5h") {
@@ -333,19 +348,10 @@ func extractClaudeQuotaResets(signals map[string]string, model string, now time.
 		}
 	}
 
-	if !longReset.IsZero() {
-		return longReset, shortReset
-	}
-	return shortReset, time.Time{}
+	return shortReset, longReset
 }
 
-type codexResetWindow struct {
-	windowMinutes int64
-	resetAt       time.Time
-}
-
-func extractCodexQuotaResets(signals map[string]string, observedAt, now time.Time) (primaryReset, secondaryReset time.Time) {
-	windows := make([]codexResetWindow, 0, 2)
+func extractCodexQuotaResets(signals map[string]string, observedAt, now time.Time) (shortReset, longReset time.Time) {
 	for _, prefix := range []string{"x-codex-primary-", "x-codex-secondary-"} {
 		windowMinutes := int64(0)
 		hasWindowMinutes := false
@@ -366,7 +372,7 @@ func extractCodexQuotaResets(signals map[string]string, observedAt, now time.Tim
 		if !ok || !resetAt.After(now) {
 			continue
 		}
-		// If window-minutes wasn't reported, default secondary to a longer horizon than primary.
+		// If window-minutes wasn't reported, default primary to short (5h) and secondary to long (7d).
 		if !hasWindowMinutes {
 			if prefix == "x-codex-secondary-" {
 				windowMinutes = 10080
@@ -374,69 +380,42 @@ func extractCodexQuotaResets(signals map[string]string, observedAt, now time.Tim
 				windowMinutes = 300
 			}
 		}
-		windows = append(windows, codexResetWindow{
-			windowMinutes: windowMinutes,
-			resetAt:       resetAt,
-		})
-	}
-	if len(windows) == 0 {
-		return time.Time{}, time.Time{}
-	}
-
-	// Primary is the longest-duration active window (e.g. 7-day 10080m or 30-day 43200m),
-	// so we never let a short 5-hour window override a weekly reset that expires sooner.
-	longIdx := 0
-	for i := 1; i < len(windows); i++ {
-		if windows[i].windowMinutes > windows[longIdx].windowMinutes ||
-			(windows[i].windowMinutes == windows[longIdx].windowMinutes && windows[i].resetAt.Before(windows[longIdx].resetAt)) {
-			longIdx = i
+		if windowMinutes <= codexShortWindowMaxMinutes {
+			if shortReset.IsZero() || resetAt.Before(shortReset) {
+				shortReset = resetAt
+			}
+		} else {
+			if longReset.IsZero() || resetAt.Before(longReset) {
+				longReset = resetAt
+			}
 		}
 	}
-	primaryReset = windows[longIdx].resetAt
-
-	for i, w := range windows {
-		if i == longIdx {
-			continue
-		}
-		if secondaryReset.IsZero() || w.resetAt.Before(secondaryReset) {
-			secondaryReset = w.resetAt
-		}
-	}
-	return primaryReset, secondaryReset
+	return shortReset, longReset
 }
 
-func extractDevinQuotaResets(signals map[string]string, now time.Time) (primaryReset, secondaryReset time.Time) {
-	var longReset time.Time
-	var shortReset time.Time
+func extractDevinQuotaResets(signals map[string]string, now time.Time) (shortReset, longReset time.Time) {
+	if t, ok := parseQuotaResetTimestamp(signals["daily_quota_reset_at"]); ok && t.After(now) {
+		shortReset = t
+	}
 	if t, ok := parseQuotaResetTimestamp(signals["weekly_quota_reset_at"]); ok && t.After(now) {
 		longReset = t
 	} else if t, ok := parseQuotaResetTimestamp(signals["plan_end"]); ok && t.After(now) {
 		longReset = t
 	}
-	if t, ok := parseQuotaResetTimestamp(signals["daily_quota_reset_at"]); ok && t.After(now) {
-		shortReset = t
-	}
-	if !longReset.IsZero() {
-		return longReset, shortReset
-	}
-	return shortReset, time.Time{}
+	return shortReset, longReset
 }
 
-func extractGenericQuotaResets(signals map[string]string, now time.Time) (primaryReset, secondaryReset time.Time) {
+func extractGenericQuotaResets(signals map[string]string, now time.Time) (shortReset, longReset time.Time) {
+	if t, ok := parseQuotaResetTimestamp(signals["daily_reset_at"]); ok && t.After(now) {
+		shortReset = t
+	}
 	for _, key := range []string{"weekly_reset_at", "reset_at", "reset_time"} {
 		if t, ok := parseQuotaResetTimestamp(signals[key]); ok && t.After(now) {
-			primaryReset = t
+			longReset = t
 			break
 		}
 	}
-	if t, ok := parseQuotaResetTimestamp(signals["daily_reset_at"]); ok && t.After(now) {
-		if primaryReset.IsZero() {
-			primaryReset = t
-		} else {
-			secondaryReset = t
-		}
-	}
-	return primaryReset, secondaryReset
+	return shortReset, longReset
 }
 
 func parseQuotaResetTimestamp(raw string) (time.Time, bool) {
