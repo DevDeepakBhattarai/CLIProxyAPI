@@ -21,6 +21,7 @@ const (
 	Chat          = "/chat/completions"
 	Messages      = "/v1/messages"
 	Responses     = "/responses"
+	Decisions     = "/v1/decisions"
 	CatalogMaxAge = 2 * time.Hour
 )
 
@@ -196,7 +197,11 @@ func HomeRoute(modelID string, info *registry.ModelInfo) (Route, bool) {
 		selected.ID = modelID
 		selected.SupportedInputModalities = slices.Clone(info.SupportedInputModalities)
 	}
-	return (Model{ID: modelID}).route(&selected, true)
+	model := Model{ID: modelID}
+	if selected.CopilotEndpoint == Decisions {
+		model.Endpoints = []string{Decisions}
+	}
+	return model.route(&selected, true)
 }
 
 type Route struct {
@@ -214,8 +219,39 @@ type Route struct {
 	AnthropicBetas     []string
 }
 
+// AdvertisesDecisions checks the concrete account entry, without compatibility fallbacks.
+func (c *Catalog) AdvertisesDecisions(id string) bool {
+	if c == nil {
+		return false
+	}
+	model, ok := c.models[id]
+	return ok && model.allowsDecisions()
+}
+
+func (m Model) allowsDecisions() bool {
+	return (m.Policy.State == "" || m.Policy.State == "enabled") &&
+		(m.Capabilities.Type == "" || m.Capabilities.Type == "decisions" || m.Capabilities.Type == "chat") &&
+		slices.Contains(m.Endpoints, Decisions)
+}
+
+func IsDecisionsModel(id string) bool {
+	return compatibility[id].Endpoint == Decisions
+}
+
 func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
-	if m.ID == "auto" || (m.Policy.State != "" && m.Policy.State != "enabled") || (m.Picker != nil && !*m.Picker) || (m.Capabilities.Type != "" && m.Capabilities.Type != "chat") {
+	if m.ID == "auto" || (m.Policy.State != "" && m.Policy.State != "enabled") {
+		return Route{}, false
+	}
+	if m.allowsDecisions() {
+		info.Type, info.OwnedBy, info.Object = Provider, Provider, "model"
+		info.CopilotEndpoint = Decisions
+		if m.Name != "" {
+			info.DisplayName = m.Name
+		}
+		return Route{Format: translator.FormatOpenAIDecisions, Endpoint: Decisions, Info: info}, true
+	}
+	// A static Decisions profile identifies the model but never grants access.
+	if IsDecisionsModel(m.ID) || (m.Picker != nil && !*m.Picker) || (m.Capabilities.Type != "" && m.Capabilities.Type != "chat") {
 		return Route{}, false
 	}
 	profile := compatibility[m.ID]
